@@ -7,3 +7,5 @@ tzdata>=2024.1
 python-multipart>=0.0.9
 pytesseract>=0.3.10
 pillow>=10.4
+google-auth>=2.63
+requests>=2.34

@@ -17,6 +17,7 @@ PROVIDERS = {
     "openai": {"base_url": None, "model": "gpt-4o-mini"},
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/", "model": "gemini-3.8-flash"},
     "claude": {"base_url": None, "model": "claude-opus-5-5"},
+    "vertex": {"base_url": None, "model": "google/gemini-3.8-flash"},  # base_url 은 VERTEX_* 값으로 만든다
     "fake": {"base_url": None, "model": "fake"},
 }
 
@@ -64,15 +65,40 @@ def stop(message):
     sys.exit(1)
 
 
+def vertex_project():
+    """Vertex AI 프로젝트 ID. VERTEX_PROJECT, GOOGLE_CLOUD_PROJECT 순으로 보고, 없으면 실행 환경 신원(ADC)에서 알아낸다.
+
+    Cloud Run에서는 메타데이터 서버가 프로젝트를 알려 준다. 키 파일은 쓰지 않는다.
+    """
+    project = os.environ.get("VERTEX_PROJECT", "").strip() or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    if project:
+        return project
+    try:
+        import google.auth
+
+        _, project = google.auth.default()
+    except Exception as e:  # 인증 정보나 패키지가 없으면 이유만 남기고 종료한다
+        stop(f"VERTEX_PROJECT 를 알아내지 못해 앱을 시작하지 않습니다. VERTEX_PROJECT 를 넣거나 실행 환경의 인증을 확인하세요. ({type(e).__name__})")
+    if not project:
+        stop("VERTEX_PROJECT 를 알아내지 못해 앱을 시작하지 않습니다. VERTEX_PROJECT 환경변수를 넣으세요.")
+    return project
+
+
+def vertex_base_url(project, location):
+    """Vertex AI의 OpenAI 호환 Chat Completions 주소. global 은 리전 접두어가 없다."""
+    host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
+    return f"https://{host}/v1/projects/{project}/locations/{location}/endpoints/openapi"
+
+
 def load_settings():
     load_dotenv(ROOT / ".env")
 
     provider = os.environ.get("LLM_PROVIDER", "openai").strip().lower()
     if provider not in PROVIDERS:
-        stop(f"LLM_PROVIDER 값 '{provider}' 를 알 수 없어 앱을 시작하지 않습니다. openai, gemini, claude, fake 중 하나를 쓰세요.")
+        stop(f"LLM_PROVIDER 값 '{provider}' 를 알 수 없어 앱을 시작하지 않습니다. openai, gemini, claude, vertex, fake 중 하나를 쓰세요.")
 
     api_key = os.environ.get("LLM_API_KEY", "").strip()
-    if provider != "fake" and not api_key:
+    if provider not in ("fake", "vertex") and not api_key:  # vertex 는 키 대신 실행 환경의 신원(ADC)으로 인증한다
         stop("LLM_API_KEY 환경변수가 없어 앱을 시작하지 않습니다.")
 
     env = os.environ.get("ENV", "local").strip()
@@ -94,11 +120,18 @@ def load_settings():
         stop("STORAGE=supabase 인데 SUPABASE_SECRET_KEY 가 없어 앱을 시작하지 않습니다.")
 
     defaults = PROVIDERS[provider]
+    model = os.environ.get("LLM_MODEL", "").strip() or defaults["model"]
+    base_url = defaults["base_url"]
+    if provider == "vertex":
+        location = os.environ.get("VERTEX_LOCATION", "").strip() or "global"
+        base_url = vertex_base_url(vertex_project(), location)
+        if "/" not in model:
+            model = "google/" + model  # Vertex 호환 주소는 google/ 접두어를 요구한다
     settings = Settings(
         provider=provider,
         api_key=api_key,
-        model=os.environ.get("LLM_MODEL", "").strip() or defaults["model"],
-        base_url=defaults["base_url"],
+        model=model,
+        base_url=base_url,
         env=env,
         commit=os.environ.get("COMMIT_SHA", "local").strip(),
         revision=os.environ.get("K_REVISION", "local"),  # Cloud Run이 리비전 이름을 넣어 준다

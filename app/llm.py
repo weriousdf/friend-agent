@@ -1,11 +1,13 @@
 """LLM 호출을 한곳에 모아 둔다.
 
 OpenAI와 Gemini는 같은 OpenAI SDK로 부르고, 주소(base_url)와 모델 이름만 다르다.
+Vertex AI도 OpenAI SDK로 부르지만 API 키 대신 실행 환경의 신원(ADC)으로 받은 접속 토큰을 쓴다.
 Claude는 Anthropic SDK로 따로 부른다. 앱 안에서 쓰는 메시지 형식은 OpenAI 형식이라서, ClaudeLLM이 Claude 형식으로 바꿔 보낸다.
 fake 는 키 없이 화면과 흐름을 확인하거나 테스트할 때 쓰는 가짜 응답이다.
 """
 import json
 import re
+import threading
 import time
 
 
@@ -37,6 +39,37 @@ class OpenAICompatibleLLM:
         for event in response:
             if event.choices and event.choices[0].delta.content:
                 yield event.choices[0].delta.content
+
+
+class VertexLLM(OpenAICompatibleLLM):
+    """Vertex AI의 OpenAI 호환 주소로 Gemini를 부른다. 키 파일 없이 ADC(Cloud Run 실행 계정 신원)로 인증한다.
+
+    접속 토큰은 기본 1시간짜리다. OpenAI SDK는 api_key 에 함수를 받으면 요청을 보낼 때마다 그 함수를 불러
+    그 요청의 Authorization 헤더에 쓴다(openai/lib/_client_auth.py 의 sync_prepare_options). 함수가 만료 전에 갱신한다.
+    """
+
+    SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    def __init__(self, model, base_url, credentials=None):
+        from openai import OpenAI
+
+        if credentials is None:
+            import google.auth
+
+            credentials, _ = google.auth.default(scopes=self.SCOPES)
+        self.credentials = credentials
+        self._lock = threading.Lock()  # FastAPI 동기 엔드포인트는 스레드풀에서 돌아 갱신이 겹칠 수 있다
+        self.client = OpenAI(api_key=self._token, base_url=base_url, timeout=60)
+        self.model = model
+
+    def _token(self):
+        """토큰이 없거나 만료(또는 임박)면 갱신해서 돌려준다. 토큰 값은 로그와 예외 문구에 넣지 않는다."""
+        with self._lock:
+            if not self.credentials.valid:  # google-auth 는 만료 몇 분 전부터 invalid 로 본다
+                from google.auth.transport.requests import Request
+
+                self.credentials.refresh(Request())
+            return self.credentials.token
 
 
 class ClaudeLLM:
@@ -165,4 +198,6 @@ def make_llm(settings):
         return FakeLLM()
     if settings.provider == "claude":
         return ClaudeLLM(settings.api_key, settings.model)
+    if settings.provider == "vertex":
+        return VertexLLM(settings.model, settings.base_url)
     return OpenAICompatibleLLM(settings.api_key, settings.model, settings.base_url)
